@@ -1,4 +1,5 @@
 import os, json
+import time
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 from concurrent.futures import ThreadPoolExecutor
@@ -69,27 +70,36 @@ def fetch(url, timeout=60):
 
 
 def run_agent(url, goal, stealth=False, timeout=120):
-    """Costs credits. Only for pages that need clicking, filters or scrolling."""
+    """Costs credits. Starts the run, then checks on it every 4 seconds until the deadline."""
     key = ("agent", url, goal, stealth)
     if key in _cache:
         return _cache[key]
-
-    def call():
+    try:
         kwargs = {"goal": goal, "url": url}
         if stealth:
             kwargs["browser_profile"] = BrowserProfile.STEALTH
-        resp = client.agent.run(**kwargs)
-        if resp.status == RunStatus.COMPLETED:
-            return {"ok": True, "result": resp.result, "url": url,
+        queued = client.agent.queue(**kwargs)
+        if queued.error or not queued.run_id:
+            return {"ok": False, "url": url, "error": f"could not start: {queued.error}",
                     "retrieved_at": now_iso()}
-        msg = resp.error.message if resp.error else str(resp.status)
-        return {"ok": False, "url": url, "error": msg, "retrieved_at": now_iso()}
-
-    out = _with_timeout(call, timeout)
-    if out.get("ok"):
-        _cache[key] = out
-    return out
-
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            run = client.runs.get(queued.run_id)
+            if run.status == RunStatus.COMPLETED:
+                out = {"ok": True, "result": run.result, "url": url,
+                       "run_id": queued.run_id, "retrieved_at": now_iso()}
+                _cache[key] = out
+                return out
+            if run.status in (RunStatus.FAILED, RunStatus.CANCELLED):
+                msg = run.error.message if run.error else str(run.status)
+                return {"ok": False, "url": url, "error": msg,
+                        "run_id": queued.run_id, "retrieved_at": now_iso()}
+            time.sleep(4)
+        return {"ok": False, "url": url, "run_id": queued.run_id, "retrieved_at": now_iso(),
+                "error": f"still running after {timeout}s"}
+    except Exception as e:
+        return {"ok": False, "url": url, "error": f"{type(e).__name__}: {e}",
+                "retrieved_at": now_iso()}
 
 def parallel_map(fn, items, max_workers=4):
     """Run fn on many items at once, at most 4 at a time. One failure doesn't stop the rest."""
@@ -118,4 +128,3 @@ if __name__ == "__main__":
         f = fetch(first)
         print("fetch ok:", f["ok"], "|", first)
         print((f.get("text") or f.get("error", ""))[:300])
-        
