@@ -10,7 +10,32 @@ from tinyfish import TinyFish, RunStatus, BrowserProfile
 load_dotenv()
 client = TinyFish()  # reads TINYFISH_API_KEY from .env
 
-_cache = {}                      # same query/URL is never processed twice
+from pathlib import Path
+CACHE_FILE = Path("cache.json")
+MAX_AGE_SECONDS = 3 * 3600   # entries older than 3 hours are ignored
+
+def _is_fresh(entry):
+    try:
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(entry["retrieved_at"])).total_seconds()
+        return age < MAX_AGE_SECONDS
+    except Exception:
+        return False
+
+def _load_cache():
+    try:
+        raw = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+        return {tuple(json.loads(k)): v for k, v in raw.items() if _is_fresh(v)}
+    except Exception:
+        return {}
+
+def _save_cache():
+    try:
+        raw = {json.dumps(list(k)): v for k, v in _cache.items()}
+        CACHE_FILE.write_text(json.dumps(raw, default=str), encoding="utf-8")
+    except Exception:
+        pass
+
+_cache = _load_cache()             # same query/URL is never processed twice
 _timeout_pool = ThreadPoolExecutor(max_workers=8)
 
 
@@ -89,6 +114,7 @@ def run_agent(url, goal, stealth=False, timeout=120):
                 out = {"ok": True, "result": run.result, "url": url,
                        "run_id": queued.run_id, "retrieved_at": now_iso()}
                 _cache[key] = out
+                _save_cache()
                 return out
             if run.status in (RunStatus.FAILED, RunStatus.CANCELLED):
                 msg = run.error.message if run.error else str(run.status)
